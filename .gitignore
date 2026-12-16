@@ -1,0 +1,11 @@
+.gradle/
+.idea/
+**/build/
+local.properties
+.sdk/
+.release-signing/
+*.iml
+*.png
+*.apk
+پسوردی که برای لاگین به مسیج های گوگل گذاشتم.txt
+*.zip
