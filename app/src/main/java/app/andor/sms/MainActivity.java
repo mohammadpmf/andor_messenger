@@ -32,11 +32,19 @@ import android.os.SystemClock;
 import android.provider.Settings;
 import android.provider.Telephony;
 import android.provider.ContactsContract.CommonDataKinds.Phone;
+import android.provider.ContactsContract.QuickContact;
 import android.telephony.PhoneNumberUtils;
 import android.telephony.SubscriptionManager;
 import android.text.Editable;
 import android.text.InputFilter;
 import android.text.InputType;
+import android.text.Layout;
+import android.text.SpannableString;
+import android.text.Spanned;
+import android.text.method.LinkMovementMethod;
+import android.text.style.ClickableSpan;
+import android.text.style.URLSpan;
+import android.text.util.Linkify;
 import android.text.TextUtils;
 import android.text.TextWatcher;
 import android.text.format.DateUtils;
@@ -54,25 +62,33 @@ import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.Button;
 import android.widget.BaseAdapter;
+import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ListView;
 import android.widget.ProgressBar;
+import android.widget.RadioButton;
+import android.widget.RadioGroup;
 import android.widget.ScrollView;
 import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
-import java.text.SimpleDateFormat;
+import android.icu.text.SimpleDateFormat;
+import android.icu.util.ULocale;
+import android.icu.util.TimeZone;
 import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.Date;
+import java.util.EnumMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.function.Supplier;
 
 import static android.provider.Telephony.Sms.*;
 
@@ -100,7 +116,7 @@ public final class MainActivity extends Activity {
     private MessageSize smsTextSize;
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final Runnable reload = this::refresh;
-    private final Runnable searchReload = this::refresh;
+    private final Runnable searchReload = () -> refresh(false);
     private final ContentObserver observer = new ContentObserver(ui) {
         @Override public void onChange(boolean selfChange) {
             ui.removeCallbacks(reload);
@@ -118,6 +134,8 @@ public final class MainActivity extends Activity {
     private long thread = -1;
     private String address = "";
     private LinearLayout root;
+    private FrameLayout previewPanel;
+    private UndoBar undoBar;
     private LinearLayout rows;
     private ScrollView scroll;
     private ListView previews;
@@ -131,17 +149,17 @@ public final class MainActivity extends Activity {
     private TextView previewHint;
     private EditText recipient;
     private EditText draft;
-    private EditText names;
-    private EditText domains;
     private EditText phrases;
+    private EditText whitelist;
     private Switch optOut11;
     private Switch contactDisplay;
     private String draftText = "";
-    private String draftNames;
-    private String draftDomains;
     private String draftPhrases;
+    private String draftWhitelist;
     private Boolean draftOptOut11;
     private String searchQuery = "";
+    private boolean searchByText;
+    private long searchRevision;
     private long highlightedMessage = -1;
     private long expandedSimMessage = -1;
     private String expandedSimLabel;
@@ -157,12 +175,26 @@ public final class MainActivity extends Activity {
     private Button simButton;
     private TextView threadTitle;
     private ImageView threadPhoto;
+    private Button threadContactButton;
     private final Runnable pauseTick = this::updatePause;
     private volatile int request;
+    private SmsStore.HistoryMode historyMode;
+    private boolean choosingHistory;
+    private boolean savingHistory;
+    private record ListAnchor(long key, int position, int top) {}
+    private final EnumMap<Page, ListAnchor> listAnchors = new EnumMap<>(Page.class);
+    private Page previewPage;
+    private boolean previewLoaded;
+    private final LinkedHashMap<Long, SmsStore.Message> selectedMessages = new LinkedHashMap<>();
+    private Button deleteSelectedButton;
+    private LinearLayout selectionBar;
+    private boolean selectionMode;
+    private boolean deletingSelection;
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         store = new SmsStore(this);
+        historyMode = store.historyMode();
         rules = new FilterRules(this);
         vazir = getResources().getFont(R.font.vazir_regular);
         vazirBold = getResources().getFont(R.font.vazir_bold);
@@ -183,13 +215,19 @@ public final class MainActivity extends Activity {
             address = state.getString("address", "");
             thread = state.getLong("thread", -1);
             draftText = state.getString("draft", "");
-            draftNames = state.getString("names");
-            draftDomains = state.getString("domains");
             draftPhrases = state.getString("phrases");
+            draftWhitelist = state.getString("whitelist");
+            for (Page listPage : Page.values()) {
+                long[] saved = state.getLongArray("list_anchor_" + listPage.name());
+                if (saved != null && saved.length == 3) {
+                    listAnchors.put(listPage, new ListAnchor(saved[0], (int) saved[1], (int) saved[2]));
+                }
+            }
             if (state.containsKey("opt_out_11")) {
                 draftOptOut11 = state.getBoolean("opt_out_11");
             }
             searchQuery = state.getString("query", "");
+            searchByText = state.getBoolean("search_by_text");
             highlightedMessage = state.getLong("highlighted", -1);
             initialThreadScroll = page == Page.THREAD;
             render();
@@ -228,6 +266,9 @@ public final class MainActivity extends Activity {
         } else {
             refresh();
         }
+        if (isDefault && historyMode == null && !choosingHistory && !savingHistory) {
+            showHistoryChoice(SmsStore.HistoryMode.CURRENT);
+        }
         updatePause();
         loadContacts();
         updateSimButton();
@@ -262,19 +303,26 @@ public final class MainActivity extends Activity {
         state.putLong("thread", thread);
         state.putString("address", recipient == null ? address : recipient.getText().toString());
         state.putString("draft", draft == null ? draftText : draft.getText().toString());
-        state.putString("names", names == null ? draftNames : names.getText().toString());
-        state.putString("domains", domains == null ? draftDomains : domains.getText().toString());
         state.putString("phrases", phrases == null ? draftPhrases : phrases.getText().toString());
+        state.putString("whitelist", whitelist == null ? draftWhitelist : whitelist.getText().toString());
+        rememberPreviewPosition();
+        listAnchors.forEach((listPage, anchor) -> state.putLongArray("list_anchor_" + listPage.name(),
+                new long[]{anchor.key(), anchor.position(), anchor.top()}));
         if (optOut11 != null) {
             state.putBoolean("opt_out_11", optOut11.isChecked());
         } else if (draftOptOut11 != null) {
             state.putBoolean("opt_out_11", draftOptOut11);
         }
         state.putString("query", searchQuery);
+        state.putBoolean("search_by_text", searchByText);
         state.putLong("highlighted", highlightedMessage);
     }
 
     @Override public void onBackPressed() {
+        if (selectionMode) {
+            endSelection();
+            return;
+        }
         if (page == Page.HOME) {
             super.onBackPressed();
         } else {
@@ -289,8 +337,7 @@ public final class MainActivity extends Activity {
             try (Cursor cursor = getContentResolver().query(data.getData(),
                     new String[]{Phone.NUMBER}, null, null, null)) {
                 if (cursor != null && cursor.moveToFirst()) {
-                    recipient.setText(cursor.getString(0));
-                    draft.requestFocus();
+                    selectRecipient(cursor.getString(0));
                 }
             } catch (RuntimeException error) {
                 toast("خواندن شمارهٔ مخاطب ممکن نبود.");
@@ -344,6 +391,16 @@ public final class MainActivity extends Activity {
     }
 
     private void render() {
+        hideUndo();
+        previewPanel = null;
+        rememberPreviewPosition();
+        if (selectionMode) {
+            endSelection();
+        }
+        previewPage = null;
+        previewLoaded = false;
+        selectionBar = null;
+        deleteSelectedButton = null;
         rows = null;
         scroll = null;
         previews = null;
@@ -356,13 +413,13 @@ public final class MainActivity extends Activity {
         simButton = null;
         threadTitle = null;
         threadPhoto = null;
+        threadContactButton = null;
         previewAdapter = null;
         previewHint = null;
         recipient = null;
         draft = null;
-        names = null;
-        domains = null;
         phrases = null;
+        whitelist = null;
         optOut11 = null;
         contactDisplay = null;
         request++;
@@ -401,9 +458,10 @@ public final class MainActivity extends Activity {
             case SEARCH -> showSearch();
             case THREAD -> {
                 toolbar(address.isEmpty() ? "مکالمه" : contactName(address), null, null);
-                if (!address.isEmpty() && !contactName(address).equals(address)) {
-                    add(root, text(address, 13, palette.muted()), 6);
+                if (!address.isEmpty() && !contactName(address).equals(PhoneNumbers.display(address))) {
+                    add(root, text(PhoneNumbers.display(address), 13, palette.muted()), 6);
                 }
+                showThreadContactActions();
                 list(null);
                 if (SmsStore.isDefault(this)) {
                     composeBar(false);
@@ -439,8 +497,10 @@ public final class MainActivity extends Activity {
         });
         LinearLayout inboxHeader = column();
         boolean isDefault = SmsStore.isDefault(this);
-        Button search = button("جست‌وجو در متن پیام یا شماره", false, () -> {
+        Button search = button("جست‌وجوی نام یا شماره", false, () -> {
             searchQuery = "";
+            searchByText = false;
+            listAnchors.remove(Page.SEARCH);
             focusSearch = true;
             page = Page.SEARCH;
             render();
@@ -472,7 +532,12 @@ public final class MainActivity extends Activity {
         });
         LinearLayout filterControls = new LinearLayout(this);
         filterControls.setGravity(Gravity.CENTER_VERTICAL);
-        filterControls.addView(toggle, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        if (largeSystemText()) {
+            filterControls.setOrientation(LinearLayout.VERTICAL);
+            add(filterControls, toggle, 4);
+        } else {
+            filterControls.addView(toggle, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        }
         pauseButton = button("رفع موقت فیلتر", false, () -> {
             if (!rules.pauseForMinute()) {
                 toast("توقف موقت فیلتر ذخیره نشد.");
@@ -503,18 +568,29 @@ public final class MainActivity extends Activity {
             add(inboxHeader, button("تنظیم اعلان پیامک", false, this::notificationSettings), 8);
         }
 
-        LinearLayout folders = new LinearLayout(this);
+        boolean largeText = largeSystemText();
+        LinearLayout folders = largeText ? column() : equalHeightButtonRow();
         folders.setGravity(Gravity.CENTER_VERTICAL);
         TextView heading = text("مکالمه‌ها", 17, palette.ink());
         heading.setTypeface(vazirBold);
         heading.setMaxLines(1);
         heading.setEllipsize(TextUtils.TruncateAt.END);
-        folders.addView(heading, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        folders.addView(button("بایگانی", false, () -> openFolder(Page.ARCHIVE)));
+        LinearLayout folderButtons = folders;
+        if (largeText) {
+            add(folders, heading, 6);
+            folderButtons = equalHeightButtonRow();
+            add(folders, folderButtons, 0);
+        } else {
+            folders.addView(heading, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        }
+        folderButtons.addView(button("بایگانی", false, () -> openFolder(Page.ARCHIVE)),
+                new LinearLayout.LayoutParams(largeText ? 0 : ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT, largeText ? 1 : 0));
         LinearLayout.LayoutParams folderGap = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                largeText ? 0 : ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT, largeText ? 1 : 0);
         folderGap.setMarginStart(dp(6));
-        folders.addView(button("تبلیغات", false, () -> openFolder(Page.ADS)), folderGap);
+        folderButtons.addView(button("تبلیغات", false, () -> openFolder(Page.ADS)), folderGap);
         add(inboxHeader, folders, 10);
         createPreviewList(inboxHeader);
 
@@ -534,19 +610,32 @@ public final class MainActivity extends Activity {
 
     private void showSearch() {
         toolbar("جست‌وجوی پیامک", null, null);
-        EditText search = field("متن پیام یا شمارهٔ تماس", searchQuery, false);
+        Switch textMode = themedSwitch();
+        textMode.setText("جست‌وجو در متن پیامک‌ها");
+        textMode.setTextColor(palette.ink());
+        textMode.setChecked(searchByText);
+        LinearLayout modeCard = card(palette.surface());
+        add(modeCard, textMode, 0);
+        add(root, modeCard, 10);
+        if (!contactsEnabled()) {
+            add(root, text("برای جست‌وجوی نام‌ها، نمایش مخاطبان را در تنظیمات فعال کنید.", 13, palette.muted()), 8);
+        }
+        EditText search = field(searchByText ? "متن پیامک" : "نام یا شمارهٔ تماس", searchQuery, false);
         search.setSingleLine(true);
         search.setEnabled(SmsStore.isDefault(this));
+        textMode.setOnCheckedChangeListener((control, checked) -> {
+            if (selectionMode) {
+                endSelection();
+            }
+            searchByText = checked;
+            search.setHint(checked ? "متن پیامک" : "نام یا شمارهٔ تماس");
+            scheduleSearch();
+        });
         search.addTextChangedListener(new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence value, int start, int count, int after) {}
             @Override public void onTextChanged(CharSequence value, int start, int before, int count) {
                 searchQuery = value.toString();
-                request++;
-                if (previews != null) {
-                    previews.setSelection(0);
-                }
-                ui.removeCallbacks(searchReload);
-                ui.postDelayed(searchReload, 180);
+                scheduleSearch();
             }
             @Override public void afterTextChanged(Editable value) {}
         });
@@ -558,6 +647,21 @@ public final class MainActivity extends Activity {
             search.post(() -> getSystemService(InputMethodManager.class)
                     .showSoftInput(search, InputMethodManager.SHOW_IMPLICIT));
         }
+    }
+
+    private void scheduleSearch() {
+        listAnchors.remove(Page.SEARCH);
+        previewLoaded = false;
+        if (selectionMode) {
+            endSelection();
+        }
+        request++;
+        if (previewAdapter != null) {
+            showEmpty(searchQuery.trim().isEmpty() ? emptyMessage() : "در حال جست‌وجو…");
+            previews.setSelection(0);
+        }
+        ui.removeCallbacks(searchReload);
+        ui.postDelayed(searchReload, 100);
     }
 
     private static String filterStatus(boolean enabled) {
@@ -648,6 +752,8 @@ public final class MainActivity extends Activity {
         toolbar("تنظیمات", null, null);
         list(null);
         add(rows, button("پیام‌رسان پیش‌فرض گوشی", false, this::defaultSmsSettings), 14);
+        add(rows, button("نحوهٔ نمایش پیامک‌های پیشین", false,
+                () -> showHistoryChoice(historyMode == null ? SmsStore.HistoryMode.CURRENT : historyMode)), 14);
         LinearLayout custom = card(palette.tint());
         optOut11 = themedSwitch();
         optOut11.setText("فیلتر پایان «لغو ۱۱»");
@@ -667,21 +773,39 @@ public final class MainActivity extends Activity {
         phrases.setFilters(new InputFilter[]{new InputFilter.LengthFilter(2500)});
         add(rows, phrases, 22);
 
-        add(rows, sectionTitle("نام‌ها و شکل‌های نوشتاری برند"), 5);
-        add(rows, text("هر نام یا شکل نوشتاری آن را در یک خط بنویسید.", 13, palette.muted()), 7);
-        names = field("نام برند", draftNames == null ? rules.names() : draftNames, false);
-        names.setMinLines(4);
-        names.setFilters(new InputFilter[]{new InputFilter.LengthFilter(2500)});
-        add(rows, names, 22);
-        add(rows, sectionTitle("دامنه‌های برند"), 5);
-        add(rows, text("در هر خط یک دامنه وارد کنید.", 13, palette.muted()), 7);
-        domains = field("دامنه", draftDomains == null ? rules.domains() : draftDomains, false);
-        domains.setTextDirection(View.TEXT_DIRECTION_LTR);
-        domains.setMinLines(3);
-        domains.setFilters(new InputFilter[]{new InputFilter.LengthFilter(2500)});
-        add(rows, domains, 22);
+        add(rows, sectionTitle("فهرست سفید (عبارت‌های مجاز)"), 5);
+        add(rows, text("هر عبارت را در یک خط بنویسید. وجود آن در متن پیامک بر همهٔ فیلترهای دیگر، حتی لغو ۱۱ و عبارت‌های فیلتر دلخواه، اولویت دارد.", 13, palette.muted()), 7);
+        whitelist = field("عبارت مجاز", draftWhitelist == null ? rules.whitelist() : draftWhitelist, false);
+        whitelist.setMinLines(2);
+        whitelist.setMaxLines(5);
+        whitelist.setFilters(new InputFilter[]{new InputFilter.LengthFilter(2500)});
+        add(rows, whitelist, 22);
+
         add(rows, button("حریم خصوصی و دسترسی‌ها", false, () -> openPrivacy(false)), 8);
         add(rows, button("تنظیم اعلان‌های گوشی", false, this::notificationSettings), 8);
+        LinearLayout codeCard = card(palette.surface());
+        Switch maskCodes = themedSwitch();
+        maskCodes.setText("پنهان کردن کد در اعلان‌ها");
+        maskCodes.setTextColor(palette.ink());
+        maskCodes.setMinHeight(dp(50));
+        maskCodes.setChecked(SmsNotifications.maskCodesEnabled(this));
+        maskCodes.setOnCheckedChangeListener((control, checked) ->
+                SmsNotifications.setMaskCodesEnabled(this, checked));
+        add(codeCard, maskCodes, 4);
+        add(codeCard, text("در اعلان پیامک‌های حاوی کد، همهٔ رقم‌ها با * نمایش داده می‌شوند. متن کامل را در مکالمه می‌بینید.",
+                13, palette.muted()), 0);
+        add(rows, codeCard, 8);
+        Switch confirmLinks = themedSwitch();
+        confirmLinks.setText("تأیید پیش از باز کردن پیوندها");
+        confirmLinks.setTextColor(palette.ink());
+        confirmLinks.setMinHeight(dp(50));
+        confirmLinks.setChecked(!getSharedPreferences("appearance", MODE_PRIVATE)
+                .getBoolean("skip_link_confirmation", false));
+        confirmLinks.setOnCheckedChangeListener((control, checked) -> getSharedPreferences("appearance", MODE_PRIVATE)
+                .edit().putBoolean("skip_link_confirmation", !checked).apply());
+        LinearLayout linkCard = card(palette.surface());
+        add(linkCard, confirmLinks, 0);
+        add(rows, linkCard, 8);
         add(rows, button("تم برنامه", false, this::choosePalette), 8);
         Button messageSize = button(messageSizeTitle(), false, null);
         messageSize.setOnClickListener(view -> chooseMessageSize(messageSize));
@@ -698,29 +822,33 @@ public final class MainActivity extends Activity {
         add(contactCard, contactDisplay, 0);
         add(rows, contactCard, 8);
         add(root, button("ذخیرهٔ تنظیمات", true, () -> {
-            try {
-                if (rules.save(names.getText().toString(), domains.getText().toString(),
-                        optOut11.isChecked(), phrases.getText().toString())) {
-                    toast("تنظیمات ذخیره شد.");
-                    goHome();
-                } else {
-                    toast("ذخیرهٔ تنظیمات ممکن نبود.");
-                }
-            } catch (IllegalArgumentException error) {
-                domains.setError("هر خط باید یک دامنهٔ معتبر باشد.");
+            if (rules.save(optOut11.isChecked(), phrases.getText().toString(), whitelist.getText().toString())) {
+                toast("تنظیمات ذخیره شد.");
+                goHome();
+            } else {
+                toast("ذخیرهٔ تنظیمات ممکن نبود.");
             }
         }), 0);
     }
 
     private void composeBar(boolean newMessage) {
+        LinearLayout form = root;
+        if (newMessage) {
+            form = column();
+            ScrollView composeScroll = new ScrollView(this);
+            composeScroll.setFillViewport(false);
+            composeScroll.addView(form);
+            root.addView(composeScroll, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
+        }
         if (!SmsStore.isDefault(this)) {
-            add(root, button("انتخاب به‌عنوان برنامهٔ پیش‌فرض", true, () -> openPrivacy(true)), 8);
+            add(form, button("انتخاب به‌عنوان برنامهٔ پیش‌فرض", true, () -> openPrivacy(true)), 8);
         }
         if (newMessage) {
-            add(root, text("شمارهٔ گیرنده", 14, palette.muted()), 4);
+            add(form, text("شمارهٔ گیرنده", 14, palette.muted()), 4);
             LinearLayout toRow = new LinearLayout(this);
             toRow.setGravity(Gravity.CENTER_VERTICAL);
-            recipient = field("شمارهٔ تلفن", address, true);
+            recipient = field("شمارهٔ تلفن", PhoneNumbers.display(address), true);
             recipient.setSingleLine(true);
             toRow.addView(recipient, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
             LinearLayout.LayoutParams pickerParams = new LinearLayout.LayoutParams(
@@ -729,13 +857,13 @@ public final class MainActivity extends Activity {
             Button picker = button("مخاطبان", false, this::pickContact);
             picker.setEnabled(SmsStore.isDefault(this));
             toRow.addView(picker, pickerParams);
-            add(root, toRow, 12);
+            add(form, toRow, 12);
         }
 
         LinearLayout composer = new LinearLayout(this);
         if (SmsStore.isDefault(this)) {
             simButton = button("سیم‌کارت ارسال", false, this::chooseSim);
-            add(root, simButton, 6);
+            add(form, simButton, 6);
             updateSimButton();
         }
         composer.setGravity(Gravity.BOTTOM);
@@ -744,15 +872,24 @@ public final class MainActivity extends Activity {
         draft.setMaxLines(newMessage ? 9 : 4);
         draft.setMinLines(newMessage ? 5 : 1);
         draft.setGravity((newMessage ? Gravity.TOP : Gravity.CENTER_VERTICAL) | Gravity.START);
-        composer.addView(draft, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        if (newMessage) {
+            composer.setOrientation(LinearLayout.VERTICAL);
+            add(composer, draft, 8);
+        } else {
+            composer.addView(draft, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        }
         Button send = button("ارسال", true, null);
         send.setEnabled(SmsStore.isDefault(this) && (newMessage || !SmsSending.number(address).isEmpty()));
         send.setOnClickListener(view -> send(send));
-        LinearLayout.LayoutParams sendParams = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        sendParams.setMarginStart(dp(8));
-        composer.addView(send, sendParams);
-        add(root, composer, 0);
+        if (newMessage) {
+            add(composer, send, 0);
+        } else {
+            LinearLayout.LayoutParams sendParams = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            sendParams.setMarginStart(dp(8));
+            composer.addView(send, sendParams);
+        }
+        add(form, composer, 0);
     }
 
     private void pickContact() {
@@ -777,7 +914,7 @@ public final class MainActivity extends Activity {
         }
         contactDisplay.setChecked(false);
         messageDialog("دسترسی به مخاطبان",
-                "برای نمایش نام و عکس در مکالمه‌ها، اندور مخاطبان را روی همین گوشی می‌خواند.",
+                "برای نمایش نام و عکس در مکالمه‌ها و نام فرستنده در اعلان پیامک، اندور مخاطبان را روی همین گوشی می‌خواند.",
                 new DialogAction("ادامه", true, false,
                         () -> requestPermissions(new String[]{Manifest.permission.READ_CONTACTS}, CONTACT_PERMISSION)),
                 new DialogAction("انصراف", false, false, null));
@@ -796,8 +933,7 @@ public final class MainActivity extends Activity {
     }
 
     private boolean contactsEnabled() {
-        return hasContactsPermission() && getSharedPreferences("appearance", MODE_PRIVATE)
-                .getBoolean("contacts_enabled", false);
+        return ContactsDirectory.displayEnabled(this);
     }
 
     private void loadContacts() {
@@ -826,6 +962,9 @@ public final class MainActivity extends Activity {
                 contacts = latest;
                 if (previewAdapter != null) {
                     previewAdapter.notifyDataSetChanged();
+                }
+                if (page == Page.SEARCH && !searchByText && !searchQuery.trim().isEmpty()) {
+                    refresh(false);
                 }
                 if (page == Page.THREAD && threadTitle != null && !address.isEmpty()) {
                     updateThreadContact();
@@ -869,6 +1008,8 @@ public final class MainActivity extends Activity {
         search.setSingleLine(true);
         add(content, search, 12);
         ListView list = new ListView(this);
+        list.setDivider(new ColorDrawable(Color.TRANSPARENT));
+        list.setDividerHeight(dp(4));
         TextView empty = text("مخاطبی پیدا نشد.", 15, palette.muted());
         FrameLayout results = new FrameLayout(this);
         results.addView(list);
@@ -881,10 +1022,11 @@ public final class MainActivity extends Activity {
             void filter(String value) {
                 visible.clear();
                 String query = contactQuery(value);
-                String digits = PhoneNumberUtils.stripSeparators(query);
+                String digits = PhoneNumberUtils.stripSeparators(PhoneNumbers.display(query));
                 for (ContactsDirectory.Entry entry : directory.entries()) {
                     if (query.isEmpty() || contactQuery(entry.name()).contains(query)
-                            || (!digits.isEmpty() && PhoneNumberUtils.stripSeparators(entry.number()).contains(digits))) {
+                            || (!digits.isEmpty() && (PhoneNumberUtils.stripSeparators(entry.number()).contains(digits)
+                            || PhoneNumberUtils.stripSeparators(PhoneNumbers.display(entry.number())).contains(digits)))) {
                         visible.add(entry);
                     }
                 }
@@ -910,13 +1052,39 @@ public final class MainActivity extends Activity {
         });
         Dialog dialog = new Dialog(this);
         list.setOnItemClickListener((parent, view, position, id) -> {
-            if (recipient != null) {
-                recipient.setText(adapter.getItem(position).number());
-                draft.requestFocus();
-            }
+            String number = adapter.getItem(position).number();
             dialog.dismiss();
+            selectRecipient(number);
         });
         presentDialog(dialog, "انتخاب گیرنده", content, new DialogAction("بستن", false, false, null));
+    }
+
+    private void selectRecipient(String number) {
+        if (page != Page.COMPOSE || recipient == null || draft == null) {
+            return;
+        }
+        EditText selectedField = recipient;
+        String displayed = PhoneNumbers.display(number);
+        selectedField.setText(displayed);
+        draft.requestFocus();
+        work.execute(() -> {
+            long existing;
+            try {
+                existing = store.conversationForNumber(number);
+            } catch (RuntimeException unavailable) {
+                return;
+            }
+            if (existing < 0) {
+                return;
+            }
+            runOnUiThread(() -> {
+                if (!isDestroyed() && page == Page.COMPOSE && recipient == selectedField
+                        && selectedField.isEnabled() && displayed.contentEquals(selectedField.getText())) {
+                    Page parent = composeParent == Page.THREAD ? Page.HOME : composeParent;
+                    openThread(existing, number, -1, parent, draft.getText().toString());
+                }
+            });
+        });
     }
 
     private static String contactQuery(String value) {
@@ -926,13 +1094,55 @@ public final class MainActivity extends Activity {
 
     private String contactName(String number) {
         ContactsDirectory.Entry entry = contacts == null ? null : contacts.lookup(number);
-        return entry == null || TextUtils.isEmpty(entry.name()) ? number : entry.name();
+        return PhoneNumbers.display(entry == null || TextUtils.isEmpty(entry.name()) ? number : entry.name());
     }
 
     private void updateThreadContact() {
         ContactsDirectory.Entry entry = contacts == null ? null : contacts.lookup(address);
         threadTitle.setText(contactName(address));
         showContactPhoto(threadPhoto, entry == null ? null : entry.photo(), View.GONE);
+        if (threadContactButton != null) {
+            threadContactButton.setVisibility(entry != null && entry.lookupUri() != null ? View.VISIBLE : View.GONE);
+        }
+    }
+
+    private void showThreadContactActions() {
+        String number = SmsSending.number(address);
+        if (number.isEmpty()) {
+            return;
+        }
+        LinearLayout actions = new LinearLayout(this);
+        actions.setGravity(Gravity.CENTER_VERTICAL);
+        Button call = button("تماس", false, () -> {
+            try {
+                startActivity(new Intent(Intent.ACTION_DIAL, Uri.fromParts("tel", number, null)));
+            } catch (ActivityNotFoundException unavailable) {
+                toast("برنامهٔ شماره‌گیر در دسترس نیست.");
+            }
+        });
+        actions.addView(call, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        threadContactButton = button("راه‌های ارتباطی", false, this::openContactMethods);
+        LinearLayout.LayoutParams methods = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
+        methods.setMarginStart(dp(8));
+        actions.addView(threadContactButton, methods);
+        updateThreadContact();
+        add(root, actions, 8);
+    }
+
+    private void openContactMethods() {
+        ContactsDirectory.Entry entry = contactsEnabled() && contacts != null ? contacts.lookup(address) : null;
+        if (entry == null || entry.lookupUri() == null) {
+            return;
+        }
+        try {
+            QuickContact.showQuickContact(this, threadContactButton, entry.lookupUri(), null, Phone.CONTENT_ITEM_TYPE);
+        } catch (ActivityNotFoundException | SecurityException unavailable) {
+            try {
+                startActivity(new Intent(Intent.ACTION_VIEW, entry.lookupUri()));
+            } catch (ActivityNotFoundException | SecurityException missing) {
+                toast("صفحهٔ اطلاعات مخاطب در دسترس نیست.");
+            }
+        }
     }
 
     private void showContactPhoto(ImageView view, Uri uri, int hidden) {
@@ -1038,7 +1248,7 @@ public final class MainActivity extends Activity {
         showChoices("تم برنامه", labels, selected, swatches, choice -> {
             getSharedPreferences("appearance", MODE_PRIVATE).edit().putInt("theme", choice).apply();
             applyPalette();
-            if (names != null) {
+            if (phrases != null) {
                 rememberFilterDraft();
             }
             render();
@@ -1143,6 +1353,13 @@ public final class MainActivity extends Activity {
     }
 
     private void refresh() {
+        refresh(true);
+    }
+
+    private void refresh(boolean invalidateSearch) {
+        if (invalidateSearch) {
+            searchRevision++;
+        }
         Page requested = page;
         if (!resumed || (rows == null && previews == null && history == null) || requested == Page.SETTINGS
                 || requested == Page.PRIVACY || isDestroyed()) {
@@ -1152,11 +1369,21 @@ public final class MainActivity extends Activity {
             showEmpty("برای مشاهدهٔ پیامک‌ها، برنامه را پیش‌فرض کنید.");
             return;
         }
+        if (historyMode == null || savingHistory) {
+            showEmpty("نحوهٔ نمایش پیامک‌های پیشین را انتخاب کنید.");
+            if (!choosingHistory && !savingHistory) {
+                showHistoryChoice(SmsStore.HistoryMode.CURRENT);
+            }
+            return;
+        }
         int token = ++request;
         long requestedThread = thread;
         int limit = historyLimit;
         long anchor = highlightedMessage;
         String query = searchQuery;
+        boolean byText = searchByText;
+        ContactsDirectory directory = contactsEnabled() ? contacts : null;
+        long revision = searchRevision;
         long start = SystemClock.elapsedRealtime();
         work.execute(() -> {
             if (token != request) {
@@ -1176,7 +1403,7 @@ public final class MainActivity extends Activity {
                 List<SmsStore.Message> messages = switch (requested) {
                     case HOME -> store.conversations(false);
                     case ARCHIVE -> store.conversations(true);
-                    case SEARCH -> store.search(query);
+                    case SEARCH -> store.search(query, byText, directory, revision);
                     case ADS -> store.ads();
                     default -> throw new IllegalStateException("Page has no message list");
                 };
@@ -1186,6 +1413,8 @@ public final class MainActivity extends Activity {
                         if (requested == Page.HOME) {
                             previews.post(() -> Log.d("AndorSms", "Conversation list in "
                                     + (SystemClock.elapsedRealtime() - start) + " ms"));
+                        } else if (requested == Page.SEARCH) {
+                            Log.d("AndorSms", "Search results in " + (SystemClock.elapsedRealtime() - start) + " ms");
                         }
                     }
                 });
@@ -1200,11 +1429,35 @@ public final class MainActivity extends Activity {
     }
 
     private void display(List<SmsStore.Message> messages) {
+        ListAnchor restore = previewLoaded ? null : listAnchors.get(page);
         previewHint.setText(emptyMessage());
         if (page == Page.HOME) {
             previewHint.setVisibility(messages.isEmpty() ? View.VISIBLE : View.GONE);
         }
         previewAdapter.setMessages(messages);
+        previewLoaded = true;
+        if (restore != null) {
+            int position = restore.position();
+            int index = previewAdapter.indexOf(restore.key());
+            if (index >= 0) {
+                position = index + previews.getHeaderViewsCount();
+            }
+            if (previews.getCount() > 0) {
+                previews.setSelectionFromTop(Math.max(0, Math.min(position, previews.getCount() - 1)), restore.top());
+            }
+        }
+    }
+
+    private void rememberPreviewPosition() {
+        if (!previewLoaded || previews == null || previewPage == null || previews.getChildCount() == 0) {
+            return;
+        }
+        int position = previews.getFirstVisiblePosition();
+        Object item = previews.getItemAtPosition(position);
+        long key = item instanceof SmsStore.Message message
+                ? (previewPage == Page.HOME || previewPage == Page.ARCHIVE
+                        || (previewPage == Page.SEARCH && !searchByText) ? message.thread() : message.id()) : -1;
+        listAnchors.put(previewPage, new ListAnchor(key, position, previews.getChildAt(0).getTop()));
     }
 
     private void displayHistory(SmsStore.History records) {
@@ -1256,7 +1509,8 @@ public final class MainActivity extends Activity {
             case ADS -> "هنوز پیام تبلیغاتی ثبت نشده است.";
             case ARCHIVE -> "مکالمه‌ای در بایگانی نیست.";
             case SEARCH -> searchQuery.trim().isEmpty()
-                    ? "برای جست‌وجو، متن یا شماره‌ای وارد کن." : "پیامکی پیدا نشد.";
+                    ? (searchByText ? "متن پیامک را وارد کنید." : "نام یا شمارهٔ تماس را وارد کنید.")
+                    : (searchByText ? "پیامکی پیدا نشد." : "مکالمه‌ای پیدا نشد.");
             case THREAD -> "این مکالمه خالی است.";
             default -> "هنوز مکالمه‌ای وجود ندارد.";
         };
@@ -1279,7 +1533,7 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private void cancelNotifications(List<Long> ids) {
+    private void cancelNotifications(Iterable<Long> ids) {
         for (long id : ids) {
             SmsNotifications.cancel(this, id);
         }
@@ -1287,16 +1541,21 @@ public final class MainActivity extends Activity {
 
     private void openPreview(SmsStore.Message message) {
         if (page == Page.ADS) {
-            messageDialog(contactName(addressOf(message)), message.body(), 15 + smsTextSize.offset,
+            TextView details = text("", 15 + smsTextSize.offset, palette.ink());
+            details.setText(linkedBody(message.body()));
+            details.setMovementMethod(LinkMovementMethod.getInstance());
+            details.setPadding(dp(14), dp(12), dp(14), dp(12));
+            presentDialog(new Dialog(this), contactName(addressOf(message)), popupScroll(details),
                     new DialogAction("بستن", true, false, null),
                     new DialogAction("حذف", false, true, () -> confirmDelete(message, false)));
         } else {
-            openThread(message.thread(), addressOf(message), page == Page.SEARCH ? message.id() : -1, page);
+            openThread(message.thread(), addressOf(message), page == Page.SEARCH && searchByText ? message.id() : -1, page);
         }
     }
 
     private final class PreviewAdapter extends BaseAdapter {
         private List<SmsStore.Message> messages = java.util.Collections.emptyList();
+        private final Page listPage = page;
 
         void setMessages(List<SmsStore.Message> messages) {
             this.messages = messages;
@@ -1312,7 +1571,21 @@ public final class MainActivity extends Activity {
         }
 
         @Override public long getItemId(int position) {
-            return getItem(position).id();
+            SmsStore.Message message = getItem(position);
+            boolean conversations = listPage == Page.HOME || listPage == Page.ARCHIVE
+                    || (listPage == Page.SEARCH && !searchByText);
+            return conversations ? message.thread() : message.id();
+        }
+
+        int indexOf(long key) {
+            if (key >= 0) {
+                for (int i = 0; i < getCount(); i++) {
+                    if (getItemId(i) == key) {
+                        return i;
+                    }
+                }
+            }
+            return -1;
         }
 
         @Override public boolean hasStableIds() {
@@ -1334,6 +1607,7 @@ public final class MainActivity extends Activity {
         private final TextView stamp;
         private final TextView preview;
         private final TextView badge;
+        private final TextView selectionMark;
 
         PreviewRow() {
             super(MainActivity.this);
@@ -1389,10 +1663,20 @@ public final class MainActivity extends Activity {
             LayoutParams badgeParams = new LayoutParams(dp(26), dp(26));
             badgeParams.setMarginStart(dp(8));
             addView(badge, badgeParams);
+            selectionMark = text("", 20, palette.accent());
+            selectionMark.setGravity(Gravity.CENTER);
+            LayoutParams selectionParams = new LayoutParams(dp(28), dp(28));
+            selectionParams.setMarginStart(dp(6));
+            addView(selectionMark, selectionParams);
+            selectionMark.setVisibility(View.GONE);
         }
 
         void bind(SmsStore.Message message) {
-            setBackground(outlined(palette.surface(), 19));
+            setBackground(outlined(isMessageSelected(message) ? palette.tint() : palette.surface(), 19));
+            setActivated(isMessageSelected(message));
+            selectionMark.setVisibility(selectionMode ? View.VISIBLE : View.GONE);
+            selectionMark.setText(isMessageSelected(message) ? "✓" : "○");
+            selectionMark.setContentDescription(isMessageSelected(message) ? "انتخاب شده" : "انتخاب نشده");
             String address = addressOf(message);
             ContactsDirectory.Entry entry = contacts == null ? null : contacts.lookup(address);
             String name = contactName(address);
@@ -1410,11 +1694,13 @@ public final class MainActivity extends Activity {
 
         void bindContact(ContactsDirectory.Entry entry) {
             setBackground(outlined(palette.surface(), 19));
-            String name = TextUtils.isEmpty(entry.name()) ? entry.number() : entry.name();
+            setActivated(false);
+            selectionMark.setVisibility(View.GONE);
+            String name = PhoneNumbers.display(TextUtils.isEmpty(entry.name()) ? entry.number() : entry.name());
             bindAvatar(name, entry);
             pin.setVisibility(View.GONE);
             sender.setText(name);
-            preview.setText(entry.number());
+            preview.setText(PhoneNumbers.display(entry.number()));
             preview.setTextSize(14);
             stamp.setVisibility(View.GONE);
             showBadge(0, false);
@@ -1448,9 +1734,15 @@ public final class MainActivity extends Activity {
         String archiveAction = archived ? "بازگرداندن به مکالمه‌ها" : "بایگانی مکالمه";
         String readAction = message.unread() ? "علامت‌گذاری به‌عنوان خوانده‌شده" : "علامت‌گذاری به‌عنوان خوانده‌نشده";
         String pinAction = message.pinned() ? "برداشتن سنجاق" : "سنجاق کردن مکالمه";
-        String[] actions = archived ? new String[]{archiveAction, readAction, "حذف مکالمه"}
-                : new String[]{pinAction, archiveAction, readAction, "حذف مکالمه", "انتقال مکالمه به تبلیغات"};
-        showOptions(contactName(addressOf(message)), actions, option -> {
+        String[] actions = archived ? new String[]{archiveAction, readAction, "حذف مکالمه", "انتخاب چندتایی"}
+                : new String[]{pinAction, archiveAction, readAction, "حذف مکالمه", "انتقال مکالمه به تبلیغات", "انتخاب چندتایی"};
+        boolean allowBulk = page != Page.SEARCH || !searchByText;
+        String[] visibleActions = allowBulk ? actions : java.util.Arrays.copyOf(actions, actions.length - 1);
+        showOptions(contactName(addressOf(message)), visibleActions, option -> {
+            if (allowBulk && option == actions.length - 1) {
+                beginSelection(message);
+                return;
+            }
             if (!archived && option == 0) {
                 boolean pinned = !message.pinned();
                 changeMessages(() -> store.setPinned(message.thread(), pinned),
@@ -1480,7 +1772,7 @@ public final class MainActivity extends Activity {
 
     private void confirmDelete(SmsStore.Message message, boolean wholeConversation) {
         String title = wholeConversation ? "حذف مکالمه" : "حذف پیامک";
-        String description = wholeConversation ? "همهٔ پیامک‌های این مکالمه از گوشی حذف می‌شوند."
+        String description = wholeConversation ? "همهٔ پیامک‌های قابل مشاهدهٔ این مکالمه از گوشی حذف می‌شوند."
                 : "این پیامک از گوشی حذف می‌شود.";
         messageDialog(title, description,
                 new DialogAction("حذف", true, true, () -> changeMessages(() -> {
@@ -1494,19 +1786,181 @@ public final class MainActivity extends Activity {
     }
 
     private void changeMessages(Runnable action, String success) {
+        applyChange(() -> {
+            action.run();
+            return null;
+        }, success);
+    }
+
+    private void applyChange(Supplier<Runnable> action, String success) {
+        LinearLayout source = root;
         work.execute(() -> {
             try {
-                action.run();
+                Runnable undo = action.get();
                 runOnUiThread(() -> {
                     if (!isDestroyed()) {
-                        if (success != null) {
+                        if (undo != null && root == source && resumed) {
+                            showUndo(success, undo);
+                        } else if (success != null) {
                             toast(success);
                         }
                         refresh();
                     }
                 });
             } catch (RuntimeException error) {
-                runOnUiThread(() -> toast("تغییر پیامک‌ها انجام نشد."));
+                runOnUiThread(() -> {
+                    if (!isDestroyed()) {
+                        toast("تغییر پیامک‌ها انجام نشد.");
+                        refresh();
+                    }
+                });
+            }
+        });
+    }
+
+    private boolean selectingConversations() {
+        return page == Page.HOME || page == Page.ARCHIVE || (page == Page.SEARCH && !searchByText);
+    }
+
+    private long selectionKey(SmsStore.Message message) {
+        return selectingConversations() ? message.thread() : message.id();
+    }
+
+    private boolean isMessageSelected(SmsStore.Message message) {
+        return selectionMode && selectedMessages.containsKey(selectionKey(message));
+    }
+
+    private void createSelectionBar() {
+        selectionBar = column();
+        selectionBar.setVisibility(View.GONE);
+        LinearLayout controls = equalHeightButtonRow();
+        controls.setGravity(Gravity.CENTER_VERTICAL);
+        Button cancel = button("لغو انتخاب", false, this::endSelection);
+        Button all = button("انتخاب همه", false, () -> {
+            BaseAdapter adapter = previewAdapter != null ? previewAdapter : historyAdapter;
+            if (adapter != null && !deletingSelection) {
+                for (int i = 0; i < adapter.getCount(); i++) {
+                    SmsStore.Message message = (SmsStore.Message) adapter.getItem(i);
+                    selectedMessages.put(selectionKey(message), message);
+                }
+                updateSelection();
+            }
+        });
+        controls.addView(all, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        LinearLayout.LayoutParams cancelParams = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
+        cancelParams.setMarginStart(dp(8));
+        controls.addView(cancel, cancelParams);
+        add(selectionBar, controls, 6);
+        deleteSelectedButton = button("حذف انتخاب‌شده‌ها", true, this::confirmBulkDelete);
+        add(selectionBar, deleteSelectedButton, 8);
+        add(root, selectionBar, 0);
+    }
+
+    private void beginSelection(SmsStore.Message message) {
+        if (selectionBar == null || deletingSelection) {
+            return;
+        }
+        hideKeyboard();
+        selectionMode = true;
+        selectedMessages.clear();
+        selectedMessages.put(selectionKey(message), message);
+        selectionBar.setVisibility(View.VISIBLE);
+        updateSelection();
+    }
+
+    private void toggleSelection(SmsStore.Message message) {
+        if (deletingSelection) {
+            return;
+        }
+        long key = selectionKey(message);
+        if (selectedMessages.remove(key) == null) {
+            selectedMessages.put(key, message);
+        }
+        updateSelection();
+    }
+
+    private void endSelection() {
+        selectionMode = false;
+        selectedMessages.clear();
+        if (selectionBar != null) {
+            selectionBar.setVisibility(View.GONE);
+        }
+        updateSelection();
+    }
+
+    private void updateSelection() {
+        if (deleteSelectedButton != null) {
+            deleteSelectedButton.setText(deletingSelection ? "در حال حذف موارد…"
+                    : String.format(PERSIAN, "حذف %d مورد انتخاب‌شده", selectedMessages.size()));
+            deleteSelectedButton.setEnabled(!selectedMessages.isEmpty() && !deletingSelection);
+        }
+        if (previewAdapter != null) {
+            previewAdapter.notifyDataSetChanged();
+        }
+        if (historyAdapter != null) {
+            historyAdapter.notifyDataSetChanged();
+        }
+    }
+
+    private void confirmBulkDelete() {
+        if (selectedMessages.isEmpty() || deletingSelection) {
+            return;
+        }
+        boolean wholeConversation = selectingConversations();
+        List<SmsStore.Message> messages = new ArrayList<>(selectedMessages.values());
+        String kind = wholeConversation ? "مکالمه" : "پیامک";
+        String description = wholeConversation
+                ? String.format(PERSIAN, "همهٔ پیامک‌های قابل مشاهدهٔ %d مکالمهٔ انتخاب‌شده از گوشی حذف می‌شوند.", messages.size())
+                : String.format(PERSIAN, "%d پیامک انتخاب‌شده از گوشی حذف می‌شوند.", messages.size());
+        messageDialog("حذف گروهی " + kind, description,
+                new DialogAction("حذف", true, true, () -> {
+                    deletingSelection = true;
+                    updateSelection();
+                    work.execute(() -> {
+                        int failures = 0;
+                        for (SmsStore.Message message : messages) {
+                            try {
+                                deleteSelectedRecord(message, wholeConversation);
+                            } catch (RuntimeException unavailable) {
+                                failures++;
+                            }
+                        }
+                        int failed = failures;
+                        runOnUiThread(() -> {
+                            deletingSelection = false;
+                            if (!isDestroyed()) {
+                                endSelection();
+                                toast(failed == 0 ? "موارد انتخاب‌شده حذف شدند."
+                                        : String.format(PERSIAN, "%d مورد حذف نشد.", failed));
+                                refresh();
+                            }
+                        });
+                    });
+                }), new DialogAction("انصراف", false, false, null));
+    }
+
+    private void deleteSelectedRecord(SmsStore.Message message, boolean wholeConversation) {
+        if (wholeConversation) {
+            cancelNotifications(store.deleteConversation(message.thread()));
+        } else {
+            store.deleteMessage(message);
+            SmsNotifications.cancel(this, message.id());
+        }
+    }
+
+    private void showSearchConversationActions(SmsStore.Message message) {
+        work.execute(() -> {
+            try {
+                List<SmsStore.Message> candidates = store.conversations(false, message.thread());
+                boolean archived = candidates.isEmpty();
+                List<SmsStore.Message> result = archived ? store.conversations(true, message.thread()) : candidates;
+                runOnUiThread(() -> {
+                    if (!isDestroyed() && page == Page.SEARCH && !result.isEmpty()) {
+                        showConversationActions(result.get(0), archived);
+                    }
+                });
+            } catch (RuntimeException unavailable) {
+                runOnUiThread(() -> toast("خواندن مکالمه ممکن نبود."));
             }
         });
     }
@@ -1553,6 +2007,7 @@ public final class MainActivity extends Activity {
         private final TextView body;
         private final TextView stamp;
         private final TextView simInfo;
+        private final TextView selectionMark;
 
         HistoryRow() {
             super(MainActivity.this);
@@ -1570,6 +2025,8 @@ public final class MainActivity extends Activity {
             simInfo.setMaxWidth(body.getMaxWidth());
             simInfo.setPadding(0, dp(4), 0, 0);
             bubble.addView(simInfo);
+            selectionMark = text("", 15, palette.accent());
+            bubble.addView(selectionMark);
             LayoutParams params = new LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             params.bottomMargin = dp(12);
             addView(bubble, params);
@@ -1579,12 +2036,19 @@ public final class MainActivity extends Activity {
             boolean incoming = message.type() == MESSAGE_TYPE_INBOX;
             separator.setVisibility(day.isEmpty() ? View.GONE : View.VISIBLE);
             separator.setText(day);
-            bubble.setBackground(shape(message.id() == highlightedMessage ? palette.disabled()
-                    : incoming ? palette.surface() : palette.tint(), 22));
+            int fill = message.id() == highlightedMessage ? palette.disabled()
+                    : incoming ? palette.surface() : palette.tint();
+            GradientDrawable bubbleBackground = shape(fill, 22);
+            if (isMessageSelected(message)) {
+                bubbleBackground.setStroke(dp(2), palette.accent());
+            }
+            bubble.setBackground(bubbleBackground);
             LayoutParams params = (LayoutParams) bubble.getLayoutParams();
             params.gravity = incoming ? Gravity.START : Gravity.END;
             bubble.setLayoutParams(params);
-            body.setText(message.body());
+            body.setText(linkedBody(message.body()));
+            selectionMark.setVisibility(selectionMode ? View.VISIBLE : View.GONE);
+            selectionMark.setText(isMessageSelected(message) ? "✓ انتخاب شده" : "○ انتخاب نشده");
             boolean showSim = incoming && message.id() == expandedSimMessage && expandedSimLabel != null;
             simInfo.setVisibility(showSim ? View.VISIBLE : View.GONE);
             simInfo.setText(showSim ? expandedSimLabel : "");
@@ -1596,6 +2060,123 @@ public final class MainActivity extends Activity {
             };
             stamp.setText(formatTime(message.date(), "HH:mm") + state);
         }
+
+        String linkAt(float rawX, float rawY) {
+            if (!(body.getText() instanceof Spanned spans)) {
+                return null;
+            }
+            Layout layout = body.getLayout();
+            int[] location = new int[2];
+            body.getLocationOnScreen(location);
+            float x = rawX - location[0] - body.getTotalPaddingLeft() + body.getScrollX();
+            float y = rawY - location[1] - body.getTotalPaddingTop() + body.getScrollY();
+            if (layout == null || y < 0 || y >= layout.getHeight()) {
+                return null;
+            }
+            int line = layout.getLineForVertical((int) y);
+            if (x < layout.getLineLeft(line) || x >= layout.getLineRight(line)) {
+                return null;
+            }
+            int offset = layout.getOffsetForHorizontal(line, x);
+            for (SmsLink link : spans.getSpans(offset, offset, SmsLink.class)) {
+                if (offset >= spans.getSpanStart(link) && offset < spans.getSpanEnd(link)) {
+                    return link.url;
+                }
+            }
+            return null;
+        }
+    }
+
+    private SpannableString linkedBody(String value) {
+        SpannableString text = new SpannableString(value == null ? "" : value);
+        Linkify.addLinks(text, Linkify.WEB_URLS);
+        for (URLSpan link : text.getSpans(0, text.length(), URLSpan.class)) {
+            int start = text.getSpanStart(link);
+            int end = text.getSpanEnd(link);
+            text.removeSpan(link);
+            if (isWebLink(link.getURL())) {
+                text.setSpan(new SmsLink(link.getURL()), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            }
+        }
+        return text;
+    }
+
+    private boolean hasLinks(String value) {
+        SpannableString text = linkedBody(value);
+        return text.getSpans(0, text.length(), SmsLink.class).length > 0;
+    }
+
+    private void chooseMessageLink(String body) {
+        SpannableString value = linkedBody(body);
+        SmsLink[] links = value.getSpans(0, value.length(), SmsLink.class);
+        if (links.length == 1) {
+            confirmLink(links[0].url);
+        } else if (links.length > 1) {
+            String[] labels = new String[links.length];
+            for (int i = 0; i < links.length; i++) {
+                labels[i] = links[i].url;
+            }
+            showOptions("انتخاب پیوند", labels, choice -> confirmLink(labels[choice]));
+        }
+    }
+
+    private final class SmsLink extends ClickableSpan {
+        private final String url;
+        SmsLink(String url) {
+            this.url = url;
+        }
+        @Override public void onClick(View view) {
+            confirmLink(url);
+        }
+        @Override public void updateDrawState(android.text.TextPaint paint) {
+            paint.setColor(palette.accent());
+            paint.setUnderlineText(true);
+        }
+    }
+
+    private boolean isWebLink(String value) {
+        Uri uri = Uri.parse(value);
+        String scheme = uri.getScheme();
+        return ("https".equalsIgnoreCase(scheme) || "http".equalsIgnoreCase(scheme))
+                && !TextUtils.isEmpty(uri.getHost());
+    }
+
+    private void confirmLink(String url) {
+        if (!isWebLink(url)) {
+            return;
+        }
+        if (getSharedPreferences("appearance", MODE_PRIVATE).getBoolean("skip_link_confirmation", false)) {
+            openWebLink(url);
+            return;
+        }
+        LinearLayout content = column();
+        TextView destination = text(url, 14, palette.ink());
+        destination.setTextDirection(View.TEXT_DIRECTION_LTR);
+        destination.setPadding(dp(8), dp(8), dp(8), dp(8));
+        add(content, text("این پیوند در مرورگر گوشی باز می‌شود. از باز کردن آن مطمئن هستید؟", 15, palette.ink()), 8);
+        add(content, destination, 12);
+        CheckBox remember = new CheckBox(this);
+        remember.setText("دفعات بعد برای باز کردن پیوندها نپرس");
+        remember.setTypeface(vazir);
+        remember.setTextColor(palette.ink());
+        remember.setButtonTintList(ColorStateList.valueOf(palette.accent()));
+        add(content, remember, 0);
+        presentDialog(new Dialog(this), "باز کردن پیوند", popupScroll(content),
+                new DialogAction("باز کردن", true, false, () -> {
+                    if (remember.isChecked()) {
+                        getSharedPreferences("appearance", MODE_PRIVATE).edit()
+                                .putBoolean("skip_link_confirmation", true).apply();
+                    }
+                    openWebLink(url);
+                }), new DialogAction("انصراف", false, false, null));
+    }
+
+    private void openWebLink(String url) {
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)).addCategory(Intent.CATEGORY_BROWSABLE));
+        } catch (ActivityNotFoundException unavailable) {
+            toast("مرورگری برای باز کردن پیوند پیدا نشد.");
+        }
     }
 
     private void openThread(long id, String destination) {
@@ -1603,6 +2184,10 @@ public final class MainActivity extends Activity {
     }
 
     private void openThread(long id, String destination, long highlight, Page parent) {
+        openThread(id, destination, highlight, parent, "");
+    }
+
+    private void openThread(long id, String destination, long highlight, Page parent, String body) {
         hideKeyboard();
         thread = id;
         address = destination;
@@ -1612,7 +2197,7 @@ public final class MainActivity extends Activity {
         historyLimit = HISTORY_BATCH;
         historyAnchorPosition = -1;
         threadParent = parent;
-        draftText = "";
+        draftText = body;
         initialThreadScroll = true;
         page = Page.THREAD;
         render();
@@ -1629,7 +2214,14 @@ public final class MainActivity extends Activity {
 
     private void showMessageActions(SmsStore.Message message) {
         String body = message.body();
-        showOptions("پیامک", new String[]{"کپی متن", "ارسال برای دیگری", "حذف پیامک"}, option -> {
+        List<String> options = new ArrayList<>(List.of("کپی متن", "ارسال برای دیگری", "حذف پیامک", "انتخاب چندتایی"));
+        if (page == Page.SEARCH) {
+            options.add("گزینه‌های مکالمه");
+        }
+        if (hasLinks(body)) {
+            options.add("باز کردن پیوند");
+        }
+        showOptions("پیامک", options.toArray(new String[0]), option -> {
             if (option == 0) {
                 getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("پیامک", body == null ? "" : body));
                 if (Build.VERSION.SDK_INT < 33) {
@@ -1639,6 +2231,12 @@ public final class MainActivity extends Activity {
                 openCompose(body);
             } else if (option == 2) {
                 confirmDelete(message, false);
+            } else if (option == 3) {
+                beginSelection(message);
+            } else if (page == Page.SEARCH && option == 4) {
+                showSearchConversationActions(message);
+            } else {
+                chooseMessageLink(body);
             }
         });
     }
@@ -1741,8 +2339,8 @@ public final class MainActivity extends Activity {
                 visible.add(action);
             }
         }
-        LinearLayout footer = new LinearLayout(this);
-        footer.setOrientation(visible.size() > 2 ? LinearLayout.VERTICAL : LinearLayout.HORIZONTAL);
+        boolean verticalFooter = visible.size() > 2 || largeSystemText();
+        LinearLayout footer = verticalFooter ? column() : equalHeightButtonRow();
         for (int i = 0; i < visible.size(); i++) {
             DialogAction action = visible.get(i);
             Button control = button(action.title(), action.primary(), () -> {
@@ -1758,7 +2356,7 @@ public final class MainActivity extends Activity {
                             shape(palette.dark() ? 0xff9f303c : palette.danger(), 16), null));
                 }
             }
-            if (visible.size() > 2) {
+            if (verticalFooter) {
                 add(footer, control, i + 1 == visible.size() ? 0 : 8);
             } else {
                 LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
@@ -1784,15 +2382,21 @@ public final class MainActivity extends Activity {
 
     private void navigateBack() {
         hideKeyboard();
+        if (selectionMode) {
+            endSelection();
+            return;
+        }
         if (page == Page.PRIVACY) {
             closePrivacy();
             return;
         } else if (page == Page.THREAD) {
             page = threadParent;
-        } else if (page == Page.COMPOSE && composeParent == Page.THREAD) {
-            page = Page.THREAD;
-            address = "";
-            initialThreadScroll = true;
+        } else if (page == Page.COMPOSE) {
+            page = composeParent;
+            if (page == Page.THREAD) {
+                address = "";
+                initialThreadScroll = true;
+            }
         } else {
             goHome();
             return;
@@ -1806,9 +2410,8 @@ public final class MainActivity extends Activity {
         hideKeyboard();
         page = Page.HOME;
         draftText = "";
-        draftNames = null;
-        draftDomains = null;
         draftPhrases = null;
+        draftWhitelist = null;
         draftOptOut11 = null;
         searchQuery = "";
         render();
@@ -1830,10 +2433,9 @@ public final class MainActivity extends Activity {
     }
 
     private void rememberFilterDraft() {
-        if (names != null) {
-            draftNames = names.getText().toString();
-            draftDomains = domains.getText().toString();
+        if (phrases != null) {
             draftPhrases = phrases.getText().toString();
+            draftWhitelist = whitelist.getText().toString();
             draftOptOut11 = optOut11.isChecked();
         }
     }
@@ -1884,8 +2486,96 @@ public final class MainActivity extends Activity {
     }
 
     private void notificationSettings() {
-        startActivity(new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
-                .putExtra(Settings.EXTRA_APP_PACKAGE, getPackageName()));
+        NotificationManager manager = getSystemService(NotificationManager.class);
+        Intent settings = new Intent(manager.areNotificationsEnabled()
+                ? Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS : Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                .putExtra(Settings.EXTRA_APP_PACKAGE, getPackageName())
+                .putExtra(Settings.EXTRA_CHANNEL_ID, SmsNotifications.CHANNEL);
+        try {
+            startActivity(settings);
+        } catch (ActivityNotFoundException unavailable) {
+            startActivity(new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                    .putExtra(Settings.EXTRA_APP_PACKAGE, getPackageName()));
+        }
+    }
+
+    private void showHistoryChoice(SmsStore.HistoryMode selected) {
+        if (!SmsStore.isDefault(this)) {
+            openPrivacy(true);
+            return;
+        }
+        if (savingHistory) {
+            return;
+        }
+        choosingHistory = true;
+        RadioGroup choices = new RadioGroup(this);
+        choices.setOrientation(RadioGroup.VERTICAL);
+        String[] labels = {"انتقال پیامک‌های فعلی گوشی", "بازیابی پیامک‌های حذف‌شده (در صورت دسترسی)", "شروع تازه"};
+        SmsStore.HistoryMode[] modes = SmsStore.HistoryMode.values();
+        for (int i = 0; i < modes.length; i++) {
+            RadioButton radio = new RadioButton(this);
+            radio.setId(i + 1);
+            radio.setTypeface(vazir);
+            radio.setTextColor(palette.ink());
+            radio.setTextSize(15);
+            radio.setButtonTintList(ColorStateList.valueOf(palette.accent()));
+            radio.setText(labels[i]);
+            radio.setPadding(dp(6), dp(12), dp(6), dp(12));
+            choices.addView(radio, new RadioGroup.LayoutParams(-1, -2));
+        }
+        choices.check(selected.ordinal() + 1);
+        LinearLayout content = column();
+        add(content, text("انتخاب کنید پیامک‌های قبلی گوشی چگونه در اندور نمایش داده شوند.", 15, palette.muted()), 8);
+        add(content, choices, 0);
+        Dialog dialog = new Dialog(this);
+        dialog.setCancelable(historyMode != null);
+        dialog.setOnCancelListener(ignored -> choosingHistory = false);
+        presentDialog(dialog, "نمایش پیامک‌های پیشین", popupScroll(content),
+                new DialogAction("ادامه", true, false,
+                        () -> confirmHistoryChoice(modes[choices.getCheckedRadioButtonId() - 1])),
+                historyMode == null ? null : new DialogAction("انصراف", false, false, () -> choosingHistory = false));
+    }
+
+    private void confirmHistoryChoice(SmsStore.HistoryMode mode) {
+        String description = switch (mode) {
+            case CURRENT -> "پیامک‌های موجود در مخزن مشترک اندروید نمایش داده می‌شوند. اگر برنامهٔ قبلی پیامکی را فقط پنهان کرده باشد، اندروید ممکن است آن را هم در اختیار اندور قرار دهد.";
+            case ALL_AVAILABLE -> "تمام پیامک‌هایی که مخزن اندروید هنوز در اختیار برنامه قرار می‌دهد نمایش داده می‌شوند. پیامک‌های واقعاً حذف‌شده یا اطلاعات خصوصی برنامهٔ قبلی قابل بازیابی نیستند. ممکن است نتیجه مانند گزینهٔ اول باشد.";
+            case FRESH -> "تمام پیامک‌های موجود در این لحظه از فهرست، جست‌وجو، بایگانی و تبلیغات اندور پنهان می‌شوند. پیامک‌های جدید نمایش داده می‌شوند. پیام‌های قبلی روی گوشی باقی می‌مانند و با تغییر این گزینه دوباره قابل نمایش هستند.";
+        };
+        Dialog dialog = new Dialog(this);
+        dialog.setCancelable(false);
+        presentDialog(dialog, "تأیید انتخاب", popupScroll(text(description, 15, palette.ink())),
+                new DialogAction("تأیید و ادامه", true, false, () -> applyHistoryChoice(mode)),
+                new DialogAction("انتخاب دوباره", false, false, () -> showHistoryChoice(mode)));
+    }
+
+    private void applyHistoryChoice(SmsStore.HistoryMode mode) {
+        choosingHistory = false;
+        savingHistory = true;
+        request++;
+        work.execute(() -> {
+            try {
+                store.chooseHistory(mode);
+                runOnUiThread(() -> {
+                    savingHistory = false;
+                    historyMode = mode;
+                    if (!isDestroyed()) {
+                        previewLoaded = false;
+                        listAnchors.clear();
+                        goHome();
+                        toast("نحوهٔ نمایش پیامک‌ها ذخیره شد.");
+                    }
+                });
+            } catch (RuntimeException unavailable) {
+                runOnUiThread(() -> {
+                    savingHistory = false;
+                    if (!isDestroyed()) {
+                        toast("تنظیم نمایش پیامک‌ها ذخیره نشد.");
+                        showHistoryChoice(mode);
+                    }
+                });
+            }
+        });
     }
 
     private void defaultSmsSettings() {
@@ -1921,7 +2611,10 @@ public final class MainActivity extends Activity {
         heading.setEllipsize(TextUtils.TruncateAt.END);
         bar.addView(heading, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         if (page != Page.HOME) {
-            bar.addView(button("بازگشت", false, this::navigateBack));
+            LinearLayout.LayoutParams backParams = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            backParams.setMarginStart(dp(10));
+            bar.addView(button("بازگشت", false, this::navigateBack), backParams);
         } else if (action != null) {
             bar.addView(button(action, false, onAction));
         }
@@ -1949,7 +2642,10 @@ public final class MainActivity extends Activity {
     }
 
     private void createPreviewList(View header) {
+        previewPage = page;
+        createSelectionBar();
         FrameLayout panel = new FrameLayout(this);
+        previewPanel = panel;
         previews = new ListView(this);
         previews.setDivider(new ColorDrawable(Color.TRANSPARENT));
         previews.setDividerHeight(dp(6));
@@ -1958,18 +2654,23 @@ public final class MainActivity extends Activity {
                 shape(palette.surface(), 18)));
         previews.setOnItemClickListener((parent, view, position, id) -> {
             if (parent.getItemAtPosition(position) instanceof SmsStore.Message message) {
-                openPreview(message);
+                if (selectionMode) {
+                    toggleSelection(message);
+                } else {
+                    openPreview(message);
+                }
             }
         });
-        if (page == Page.HOME || page == Page.ARCHIVE || page == Page.ADS) {
-            previews.setOnItemLongClickListener((parent, view, position, id) -> {
-                if ((page == Page.ARCHIVE || !previews.isInTouchMode())
-                        && parent.getItemAtPosition(position) instanceof SmsStore.Message message) {
+        previews.setOnItemLongClickListener((parent, view, position, id) -> {
+            if (parent.getItemAtPosition(position) instanceof SmsStore.Message message) {
+                if (selectionMode) {
+                    toggleSelection(message);
+                } else if (page == Page.SEARCH || !previews.isInTouchMode()) {
                     previewActions(message);
                 }
-                return true;
-            });
-        }
+            }
+            return true;
+        });
         panel.addView(previews, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         previewHint = text(page == Page.SEARCH && searchQuery.isEmpty()
@@ -1987,13 +2688,14 @@ public final class MainActivity extends Activity {
         }
         previewAdapter = new PreviewAdapter();
         previews.setAdapter(previewAdapter);
-        if (page == Page.HOME || page == Page.ADS) {
+        if (page == Page.HOME || page == Page.ADS || page == Page.ARCHIVE) {
             installSwipe();
         }
         root.addView(panel, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
     }
 
     private void createHistoryList() {
+        createSelectionBar();
         FrameLayout panel = new FrameLayout(this);
         history = new ListView(this);
         history.setDivider(null);
@@ -2013,15 +2715,40 @@ public final class MainActivity extends Activity {
         history.addHeaderView(olderHistory, null, false);
         historyAdapter = new HistoryAdapter();
         history.setAdapter(historyAdapter);
-        history.setOnItemClickListener((parent, view, position, id) -> {
-            if (parent.getItemAtPosition(position) instanceof SmsStore.Message message
-                    && message.type() == MESSAGE_TYPE_INBOX) {
-                toggleReceivingSim(message);
+        final String[] pressedLink = {null};
+        history.setOnTouchListener((view, event) -> {
+            if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
+                pressedLink[0] = null;
+                int position = history.pointToPosition((int) event.getX(), (int) event.getY());
+                View child = history.getChildAt(position - history.getFirstVisiblePosition());
+                if (!selectionMode && child instanceof HistoryRow row) {
+                    pressedLink[0] = row.linkAt(event.getRawX(), event.getRawY());
+                }
+            } else if (event.getActionMasked() == MotionEvent.ACTION_CANCEL) {
+                pressedLink[0] = null;
             }
+            return false;
+        });
+        history.setOnItemClickListener((parent, view, position, id) -> {
+            if (parent.getItemAtPosition(position) instanceof SmsStore.Message message) {
+                if (selectionMode) {
+                    toggleSelection(message);
+                } else if (pressedLink[0] != null) {
+                    confirmLink(pressedLink[0]);
+                } else if (message.type() == MESSAGE_TYPE_INBOX) {
+                    toggleReceivingSim(message);
+                }
+            }
+            pressedLink[0] = null;
         });
         history.setOnItemLongClickListener((parent, view, position, id) -> {
-            if (position > 0) {
-                showMessageActions(historyAdapter.getItem(position - 1));
+            pressedLink[0] = null;
+            if (parent.getItemAtPosition(position) instanceof SmsStore.Message message) {
+                if (selectionMode) {
+                    toggleSelection(message);
+                } else {
+                    showMessageActions(message);
+                }
             }
             return true;
         });
@@ -2063,12 +2790,20 @@ public final class MainActivity extends Activity {
     }
 
     private void previewActions(SmsStore.Message message) {
-        if (page == Page.ADS) {
-            showOptions(contactName(addressOf(message)), new String[]{"انتقال به مکالمه‌ها", "حذف پیامک"}, option -> {
+        if (page == Page.SEARCH) {
+            if (searchByText) {
+                showMessageActions(message);
+            } else {
+                showSearchConversationActions(message);
+            }
+        } else if (page == Page.ADS) {
+            showOptions(contactName(addressOf(message)), new String[]{"انتقال به مکالمه‌ها", "حذف پیامک", "انتخاب چندتایی"}, option -> {
                 if (option == 0) {
                     restoreAd(message);
-                } else {
+                } else if (option == 1) {
                     confirmDelete(message, false);
+                } else {
+                    beginSelection(message);
                 }
             });
         } else {
@@ -2081,13 +2816,98 @@ public final class MainActivity extends Activity {
     }
 
     private void moveToAds(SmsStore.Message message) {
-        changeMessages(() -> cancelNotifications(store.moveConversationToAds(message.thread())),
-                "مکالمه به تبلیغات منتقل شد.");
+        applyChange(() -> {
+            var moved = store.moveConversationToAds(message.thread());
+            cancelNotifications(moved.keySet());
+            return () -> store.undoMoveToAds(moved);
+        }, "مکالمه به تبلیغات منتقل شد.");
+    }
+
+    private void showUndo(String message, Runnable undo) {
+        hideUndo();
+        undoBar = new UndoBar(message, undo);
+        FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM);
+        params.bottomMargin = dp(4);
+        previewPanel.addView(undoBar, params);
+    }
+
+    private void hideUndo() {
+        if (undoBar != null) {
+            previewPanel.removeView(undoBar);
+            undoBar = null;
+        }
+    }
+
+    private final class UndoBar extends LinearLayout {
+        private static final long DURATION_MS = 4000;
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Runnable timeout = this::expire;
+        private final Button restore;
+        private long deadline;
+
+        UndoBar(String message, Runnable undo) {
+            super(MainActivity.this);
+            setGravity(Gravity.CENTER_VERTICAL);
+            setBackground(shape(palette.surface(), 18));
+            setElevation(dp(4));
+            setClickable(true);
+            setPadding(dp(10), dp(8), dp(14), dp(16));
+            setWillNotDraw(false);
+            TextView label = text(message, 14, palette.ink());
+            label.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+            LayoutParams labelParams = new LayoutParams(0, LayoutParams.WRAP_CONTENT, 1);
+            labelParams.setMarginEnd(dp(8));
+            addView(label, labelParams);
+            restore = button("بازگردانی", true, () -> {
+                hideUndo();
+                changeMessages(undo, null);
+            });
+            addView(restore);
+        }
+
+        @Override protected void onAttachedToWindow() {
+            super.onAttachedToWindow();
+            deadline = SystemClock.uptimeMillis() + DURATION_MS;
+            ui.postAtTime(timeout, deadline);
+        }
+
+        @Override protected void onDetachedFromWindow() {
+            ui.removeCallbacks(timeout);
+            super.onDetachedFromWindow();
+        }
+
+        private void expire() {
+            if (restore.isPressed()) {
+                // Let a tap that started before the deadline finish.
+                ui.postDelayed(timeout, 50);
+            } else if (undoBar == this) {
+                hideUndo();
+            }
+        }
+
+        @Override protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            float remaining = Math.max(0, deadline - SystemClock.uptimeMillis()) / (float) DURATION_MS;
+            float left = dp(16);
+            float right = getWidth() - left;
+            float bottom = getHeight() - dp(7);
+            float top = bottom - dp(4);
+            float radius = (bottom - top) / 2f;
+            paint.setColor(palette.outline());
+            canvas.drawRoundRect(left, top, right, bottom, radius, radius, paint);
+            if (remaining > 0) {
+                paint.setColor(palette.accent());
+                canvas.drawRoundRect(right - (right - left) * remaining, top, right, bottom, radius, radius, paint);
+                postInvalidateOnAnimation();
+            }
+        }
     }
 
     private void installSwipe() {
         ListView list = previews;
         boolean advertising = page == Page.ADS;
+        boolean archived = page == Page.ARCHIVE;
         int slop = ViewConfiguration.get(this).getScaledTouchSlop();
         list.setOnTouchListener(new View.OnTouchListener() {
             private float x;
@@ -2097,6 +2917,9 @@ public final class MainActivity extends Activity {
             private int direction;
 
             @Override public boolean onTouch(View view, MotionEvent event) {
+                if (selectionMode) {
+                    return false;
+                }
                 float travel = event.getX() - x;
                 switch (event.getActionMasked()) {
                     case MotionEvent.ACTION_DOWN -> {
@@ -2119,7 +2942,7 @@ public final class MainActivity extends Activity {
                             return false;
                         }
                         if (direction == 0 && Math.abs(travel) > Math.max(slop, vertical)
-                                && (!advertising || travel > 0)) {
+                                && (!advertising || travel > 0) && (!archived || travel < 0)) {
                             direction = travel > 0 ? 1 : -1;
                             cancelListTouch(list, event);
                         }
@@ -2139,10 +2962,15 @@ public final class MainActivity extends Activity {
                                 SmsStore.Message moved = message;
                                 if (advertising) {
                                     restoreAd(moved);
+                                } else if (archived) {
+                                    changeMessages(() -> store.setArchived(moved, false), "مکالمه به فهرست اصلی منتقل شد.");
                                 } else if (direction < 0) {
                                     moveToAds(moved);
                                 } else {
-                                    changeMessages(() -> store.setArchived(moved, true), "مکالمه بایگانی شد.");
+                                    applyChange(() -> {
+                                        store.setArchived(moved, true);
+                                        return () -> store.undoArchive(moved);
+                                    }, "مکالمه بایگانی شد.");
                                 }
                             }
                             return true;
@@ -2221,6 +3049,36 @@ public final class MainActivity extends Activity {
         return button;
     }
 
+    private boolean largeSystemText() {
+        return getResources().getConfiguration().fontScale >= 1.25f;
+    }
+
+    private LinearLayout equalHeightButtonRow() {
+        LinearLayout row = new LinearLayout(this) {
+            @Override protected void onMeasure(int widthSpec, int heightSpec) {
+                super.onMeasure(widthSpec, heightSpec);
+                int tallest = 0;
+                for (int i = 0; i < getChildCount(); i++) {
+                    View child = getChildAt(i);
+                    if (child instanceof Button && child.getVisibility() != View.GONE) {
+                        tallest = Math.max(tallest, child.getMeasuredHeight());
+                    }
+                }
+                for (int i = 0; i < getChildCount(); i++) {
+                    View child = getChildAt(i);
+                    if (child instanceof Button && child.getVisibility() != View.GONE
+                            && child.getMeasuredHeight() < tallest) {
+                        child.measure(MeasureSpec.makeMeasureSpec(child.getMeasuredWidth(), MeasureSpec.EXACTLY),
+                                MeasureSpec.makeMeasureSpec(tallest, MeasureSpec.EXACTLY));
+                    }
+                }
+            }
+        };
+        row.setBaselineAligned(false);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        return row;
+    }
+
     private TextView text(String value, int size, int color) {
         TextView view = new TextView(this);
         view.setText(value);
@@ -2280,8 +3138,13 @@ public final class MainActivity extends Activity {
         return Math.round(size * getResources().getDisplayMetrics().density);
     }
 
-    private static String formatTime(long timestamp, String pattern) {
-        return new SimpleDateFormat(pattern, PERSIAN).format(new Date(timestamp));
+    private final java.util.Map<String, SimpleDateFormat> persianFormats = new java.util.HashMap<>();
+
+    private String formatTime(long timestamp, String pattern) {
+        SimpleDateFormat formatter = persianFormats.computeIfAbsent(pattern,
+                value -> new SimpleDateFormat(value, ULocale.forLanguageTag("fa-IR-u-ca-persian-nu-arabext")));
+        formatter.setTimeZone(TimeZone.getDefault());
+        return formatter.format(new Date(timestamp));
     }
 
     private static String addressOf(SmsStore.Message message) {

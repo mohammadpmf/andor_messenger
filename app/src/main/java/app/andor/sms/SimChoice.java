@@ -50,7 +50,7 @@ final class SimChoice {
                 String label = "سیم‌کارت " + (info.getSimSlotIndex() + 1);
                 CharSequence name = info.getDisplayName();
                 if (name != null && name.length() > 0) {
-                    label += " · " + name;
+                    label += " · " + PhoneNumbers.display(name.toString());
                 }
                 if (context.checkSelfPermission(android.Manifest.permission.READ_PHONE_NUMBERS)
                         == PackageManager.PERMISSION_GRANTED) {
@@ -58,7 +58,7 @@ final class SimChoice {
                         String number = Build.VERSION.SDK_INT >= 33
                                 ? manager.getPhoneNumber(info.getSubscriptionId()) : info.getNumber();
                         if (number != null && !number.isEmpty()) {
-                            label += " · \u2066" + number + "\u2069";
+                            label += " · \u2066" + PhoneNumbers.display(number) + "\u2069";
                         }
                     } catch (SecurityException | UnsupportedOperationException unavailable) {
                         // The slot and carrier are still available.

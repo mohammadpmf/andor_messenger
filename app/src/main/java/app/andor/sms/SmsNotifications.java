@@ -9,6 +9,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.graphics.drawable.Icon;
 import android.net.Uri;
 import android.os.Build;
 
@@ -18,6 +19,16 @@ final class SmsNotifications {
     static final String CHANNEL = "incoming_sms";
     static final String OPEN = "app.andor.sms.OPEN_SMS";
     private static final String OPEN_KEY = "notification_open_key";
+    private static final String MASK_CODES = "mask_codes";
+
+    static boolean maskCodesEnabled(Context context) {
+        return context.getSharedPreferences("notifications", Context.MODE_PRIVATE).getBoolean(MASK_CODES, false);
+    }
+
+    static void setMaskCodesEnabled(Context context, boolean enabled) {
+        context.getSharedPreferences("notifications", Context.MODE_PRIVATE).edit()
+                .putBoolean(MASK_CODES, enabled).apply();
+    }
 
     static boolean canOpen(Context context, Intent intent) {
         String key = context.getSharedPreferences("notifications", Context.MODE_PRIVATE)
@@ -28,7 +39,7 @@ final class SmsNotifications {
 
     static void ensureChannel(Context context) {
         NotificationChannel channel = new NotificationChannel(CHANNEL, "پیامک‌های دریافتی",
-                NotificationManager.IMPORTANCE_DEFAULT);
+                NotificationManager.IMPORTANCE_HIGH);
         channel.setDescription("اعلان پیامک‌های عادی");
         channel.enableVibration(true);
         context.getSystemService(NotificationManager.class).createNotificationChannel(channel);
@@ -52,11 +63,14 @@ final class SmsNotifications {
                 .setData(Uri.parse("andorsms://message/" + id))
                 .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
         PendingIntent open = PendingIntent.getActivity(context, 0, target, PendingIntent.FLAG_IMMUTABLE);
+        String preview = maskCodesEnabled(context) ? NotificationPreview.maskCodes(body) : body;
         Notification notification = new Notification.Builder(context, CHANNEL)
                 .setSmallIcon(R.drawable.ic_sms)
-                .setContentTitle(address)
-                .setContentText(body)
-                .setStyle(new Notification.BigTextStyle().bigText(body))
+                .setLargeIcon(Icon.createWithResource(context, R.mipmap.ic_launcher))
+                .setColor(0xff17665b)
+                .setContentTitle(ContactsDirectory.displayName(context, address))
+                .setContentText(preview)
+                .setStyle(new Notification.BigTextStyle().bigText(preview))
                 .setCategory(Notification.CATEGORY_MESSAGE)
                 .setVisibility(Notification.VISIBILITY_PRIVATE)
                 .setContentIntent(open)

@@ -15,8 +15,8 @@ android {
         applicationId 'app.andor.sms'
         minSdk 26
         targetSdk 35
-        versionCode 15
-        versionName '1.5.5'
+        versionCode 24
+        versionName '1.7.6'
     }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
